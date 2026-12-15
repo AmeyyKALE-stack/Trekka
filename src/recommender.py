@@ -9,13 +9,17 @@ from catboost import CatBoostClassifier
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 from scipy.sparse import csr_matrix
+from src.database import Database
+from src.personalization import build_profile, build_history_tables, normalize, with_price_bands
 
 
 class TrekkaRecommender:
 
-    def __init__(self, root):
+    def __init__(self, root, db_path=None):
 
         self.root = Path(root)
+        self.db = Database(db_path or self.root / "data/trekka_events.db")
+        self.db.initialize()
         self.data = self.root / "data" / "processed"
         self.ready = self.data / "model_ready"
         self.models = self.root / "models"
@@ -59,6 +63,8 @@ class TrekkaRecommender:
         self.products = self.products.sort_values(
             "product_id"
         ).reset_index(drop=True)
+
+        self.profile_products = with_price_bands(self.products)
 
         # Product text search
         text_columns = [
@@ -158,14 +164,8 @@ class TrekkaRecommender:
 
         user_id = int(user_id)
 
-        profile = self.interactions[
-            self.interactions["user_id"] == user_id
-        ]
-
-        if profile.empty:
-            raise ValueError("User not found.")
-
-        profile = profile.iloc[0]
+        profile = self.user_demographics(user_id)
+        tables, live_views = self.inference_history()
 
         data = candidates[
             [
@@ -180,7 +180,7 @@ class TrekkaRecommender:
         data["city"] = profile["city"]
 
         data["views"] = [
-            self.view_lookup.get((user_id, int(pid)), 0)
+            self.view_lookup.get((user_id, int(pid)), 0) + live_views.get((user_id, int(pid)), 0)
             for pid in data["product_id"]
         ]
 
@@ -225,28 +225,28 @@ class TrekkaRecommender:
 
         # User history
         data = data.merge(
-            self.history["user_stats"],
+            tables["user_stats"],
             on="user_id",
             how="left",
             validate="many_to_one"
         )
 
         data = data.merge(
-            self.history["user_category_stats"],
+            tables["user_category_stats"],
             on=["user_id", "category"],
             how="left",
             validate="many_to_one"
         )
 
         data = data.merge(
-            self.history["user_brand_stats"],
+            tables["user_brand_stats"],
             on=["user_id", "brand"],
             how="left",
             validate="many_to_one"
         )
 
         data = data.merge(
-            self.history["product_stats"],
+            tables["product_stats"],
             on="product_id",
             how="left",
             validate="many_to_one"
@@ -320,159 +320,186 @@ class TrekkaRecommender:
 
         return data[self.features]
 
-    def collaborative_scores(self, user_id, candidate_ids):
 
-        uid = str(user_id)
+    def user_demographics(self, user_id):
+        stored = self.db.get_user_profile(user_id)
+        if stored:
+            return stored
+        rows = self.interactions[self.interactions["user_id"] == int(user_id)]
+        if not rows.empty:
+            return rows.iloc[0].to_dict()
+        return {"age": int(self.numeric_medians.get("age", 41)), "gender": "__MISSING__", "city": "__MISSING__"}
 
-        if uid not in self.user_to_idx:
+    def inference_history(self):
+        """One row per observed user-product pair, with cumulative view counts.
+
+        The training snapshot remains fixed. Only actual live views extend it;
+        saves, purchases, search weights and labels never become model features.
+        """
+        live = pd.DataFrame(self.db.get_live_views())
+        if live.empty:
+            return self.history, {}
+        base = self.train[["user_id", "product_id", "views"]]
+        pairs = base.merge(live, on=["user_id", "product_id"], how="outer", suffixes=("_old", "_live"))
+        pairs["views"] = pairs["views_old"].fillna(0) + pairs["views_live"].fillna(0)
+        pairs = pairs[["user_id", "product_id", "views"]].merge(
+            self.products[["product_id", "category", "brand", "price"]], on="product_id", how="inner")
+        lookup = {(int(r.user_id), int(r.product_id)): float(r.views) for r in live.itertuples()}
+        return build_history_tables(pairs), lookup
+
+    def get_profile(self, user_id):
+        events = self.db.get_user_events(user_id)
+        matches = {}
+        for event in events:
+            query = event["search_query"]
+            if event["event_type"] != "search" or query in matches:
+                continue
+            scores = cosine_similarity(self.vectorizer.transform([query]), self.product_tfidf).ravel()
+            # Keep the ten strongest matches so broad searches don't add uniform noise.
+            positions = np.argsort(-scores, kind="stable")[:10]
+            positive = {self.item_ids[i]: float(scores[i]) for i in positions if scores[i] > 0}
+            matches[query] = normalize(positive)
+        return build_profile(user_id, self.interactions, self.profile_products, events, matches)
+
+    def collaborative_scores(self, user_id, candidate_ids, profile=None):
+        # Item co-purchase cosine is a neighbourhood signal from users who bought
+        # the same items. Live interests also work for users absent from training.
+        profile = profile or self.get_profile(user_id)
+        vector = np.array([profile["items"].get(pid, 0) for pid in self.item_ids])
+        scores = vector @ self.item_similarity
+        return self._scale(np.array([scores[self.item_to_idx[pid]] for pid in candidate_ids]))
+
+    @staticmethod
+    def _scale(scores):
+        return scores / scores.max() if scores.size and scores.max() > 0 else scores
+
+    def content_scores(self, user_id, candidate_ids, profile=None):
+        profile = profile or self.get_profile(user_id)
+        weights = np.array([profile["items"].get(pid, 0) for pid in self.item_ids])
+        if not weights.any():
             return np.zeros(len(candidate_ids))
+        text = np.asarray(self.product_tfidf.T.dot(weights)).reshape(1, -1)
+        positions = [self.item_to_idx[pid] for pid in candidate_ids]
+        return cosine_similarity(self.product_tfidf[positions], text).ravel()
 
-        user_vector = self.purchase_matrix[
-            self.user_to_idx[uid]
-        ]
+    def popular_scores(self, user_id, candidate_ids):
+        demo = self.user_demographics(user_id)
+        data = self.interactions
+        age = int(demo["age"])
+        # Match the age boundaries used by CatBoost.
+        bins = [17, 24, 34, 44, 54, 64]
+        age_groups = np.searchsorted(bins, data["age"].to_numpy(), side="left")
+        age_group = np.searchsorted(bins, age, side="left")
+        city = data[data["city"] == demo["city"]]
+        cohort = data[(data["city"] == demo["city"]) & (age_groups == age_group)]
+        if cohort.empty:
+            cohort = city if not city.empty else data
+        counts = (cohort.assign(strength=np.sqrt(cohort["views"].clip(lower=0)) + 8 * cohort["target"])
+                  .groupby("product_id")["strength"].sum())
+        scores = np.array([float(counts.get(pid, 0)) for pid in candidate_ids])
+        reason = f"Popular in {demo['city']}" if not city.empty else "Popular with Trekka shoppers"
+        return self._scale(scores), reason
 
-        all_scores = np.asarray(
-            user_vector.dot(self.item_similarity)
-        ).ravel()
+    def excluded_products(self, user_id):
+        old = self.interactions[
+            (self.interactions["user_id"] == int(user_id)) & (self.interactions["target"] == 1)]
+        state = self.db.get_saved_products(user_id)
+        return set(old["product_id"]) | state["purchased"] | state["cart"]
 
-        scores = np.array([
-            all_scores[self.item_to_idx[pid]]
-            for pid in candidate_ids
-        ])
+    def _diverse(self, ranked, top_n):
+        """Prefer at most two per brand/subcategory; relax only for sparse results."""
+        chosen, deferred = [], []
+        brands, subcategories = {}, {}
+        for idx, row in ranked.iterrows():
+            if brands.get(row["brand"], 0) >= 2 or subcategories.get(row["subcategory"], 0) >= 2:
+                deferred.append(idx)
+                continue
+            chosen.append(idx)
+            brands[row["brand"]] = brands.get(row["brand"], 0) + 1
+            subcategories[row["subcategory"]] = subcategories.get(row["subcategory"], 0) + 1
+            if len(chosen) >= top_n:
+                break
+        if len(chosen) < top_n:
+            chosen += deferred[:top_n - len(chosen)]
+        return ranked.loc[chosen].reset_index(drop=True)
 
-        if scores.max() > 0:
-            scores = scores / scores.max()
+    def _reason(self, product, profile, popular_reason):
+        if profile["cold_start"]:
+            return popular_reason
+        position = self.item_to_idx[int(product["product_id"])]
+        for event in profile["events"]:
+            pid = event["product_id"]
+            if event["event_type"] == "view" and pid in self.item_to_idx:
+                source = self.products.iloc[self.item_to_idx[pid]]
+                similarity = cosine_similarity(self.product_tfidf[position], self.product_tfidf[self.item_to_idx[pid]])[0, 0]
+                if similarity > 0.12 or source["subcategory"] == product["subcategory"]:
+                    return f"Because you viewed {source['product_name']}"
+        affinity = profile["affinities"]["category"].get(product["category"], 0)
+        if affinity > 0:
+            return f"Based on your interest in {product['category']}"
+        return "Shoppers with similar interests also liked this"
 
-        return scores
-
-    def content_scores(self, user_id, candidate_ids):
-
-        purchases = self.train[
-            (self.train["user_id"] == int(user_id)) &
-            (self.train["target"] == 1)
-        ]["product_id"].astype(int).tolist()
-
-        positions = [
-            self.item_to_idx[pid]
-            for pid in purchases
-            if pid in self.item_to_idx
-        ]
-
-        if not positions:
-            return np.zeros(len(candidate_ids))
-
-        user_profile = self.product_tfidf[
-            positions
-        ].mean(axis=0)
-
-        candidate_positions = [
-            self.item_to_idx[pid]
-            for pid in candidate_ids
-        ]
-
-        scores = cosine_similarity(
-            self.product_tfidf[candidate_positions],
-            np.asarray(user_profile)
-        ).ravel()
-
-        return scores
-
-    def recommend(
-        self,
-        query,
-        user_id,
-        max_price=None,
-        category=None,
-        brand=None,
-        top_n=10
-    ):
-
-        query = query.strip()
-
-        if not query:
-            return pd.DataFrame()
-
-        query_vector = self.vectorizer.transform([query])
-
-        relevance = cosine_similarity(
-            query_vector,
-            self.product_tfidf
-        ).ravel()
-
-        candidates = self.products.copy()
-        candidates["search_score"] = relevance
-
-        candidates = candidates[
-            candidates["search_score"] > 0
-        ].copy()
-
-        if max_price is not None:
-            candidates = candidates[
-                candidates["price"] <= max_price
-            ]
-
-        if category and category != "All":
-            candidates = candidates[
-                candidates["category"] == category
-            ]
-
-        if brand and brand != "All":
-            candidates = candidates[
-                candidates["brand"] == brand
-            ]
-
-        if candidates.empty:
-            return pd.DataFrame()
-
-        # Exclude products already purchased
-        purchased = set(
-            self.interactions[
-                (self.interactions["user_id"] == int(user_id)) &
-                (self.interactions["target"] == 1)
-            ]["product_id"].astype(int)
-        )
-
-        candidates = candidates[
-            ~candidates["product_id"].isin(purchased)
-        ].copy()
-
-        if candidates.empty:
-            return pd.DataFrame()
-
-        candidates = candidates.sort_values(
-            "search_score",
-            ascending=False
-        ).head(100).copy()
-
+    def _rank(self, user_id, candidates, profile, query="", top_n=10, similar_to=None):
+        if candidates.empty or top_n <= 0:
+            return candidates.iloc[:0].copy()
         ids = candidates["product_id"].tolist()
+        candidates = candidates.copy()
+        candidates["purchase_probability"] = self.model.predict_proba(self.candidate_features(user_id, candidates))[:, 1]
+        candidates["collaborative_score"] = self.collaborative_scores(user_id, ids, profile)
+        candidates["content_score"] = self.content_scores(user_id, ids, profile)
+        popular, popular_reason = self.popular_scores(user_id, ids)
+        affinity = np.zeros(len(candidates))
+        for column, weight in (("category", .45), ("subcategory", .25), ("brand", .2), ("price_band", .1)):
+            values = self.profile_products.set_index("product_id")[column]
+            mapped = [profile["affinities"][column].get(values.loc[pid], 0) for pid in ids]
+            affinity += weight * np.asarray(mapped)
+        candidates["affinity_score"] = self._scale(affinity)
+        if profile["cold_start"]:
+            score = .8 * popular + .2 * candidates["purchase_probability"].to_numpy()
+        else:
+            score = (.40 * candidates["affinity_score"] + .25 * self._scale(candidates["content_score"].to_numpy())
+                     + .15 * candidates["collaborative_score"] + .20 * candidates["purchase_probability"])
+        if query:
+            score = .55 * self._scale(candidates["search_score"].to_numpy()) + .45 * score
+        if similar_to is not None:
+            positions = [self.item_to_idx[pid] for pid in ids]
+            similarity = cosine_similarity(self.product_tfidf[positions],
+                                            self.product_tfidf[self.item_to_idx[similar_to]]).ravel()
+            score = .8 * similarity + .2 * score
+        candidates["final_score"] = score
+        candidates["reason"] = [self._reason(row, profile, popular_reason) for _, row in candidates.iterrows()]
+        if similar_to is not None:
+            name = self.products.iloc[self.item_to_idx[similar_to]]["product_name"]
+            candidates["reason"] = f"Similar to {name}"
+        ranked = candidates.sort_values(["final_score", "product_id"], ascending=[False, True], kind="stable")
+        return self._diverse(ranked, top_n)
 
-        # CatBoost prediction
-        X = self.candidate_features(
-            user_id, candidates
-        )
+    def recommend(self, query, user_id, max_price=None, category=None, brand=None, top_n=10):
+        query = str(query or "").strip()
+        candidates = self.products[~self.products["product_id"].isin(self.excluded_products(user_id))].copy()
+        if query:
+            relevance = cosine_similarity(self.vectorizer.transform([query]), self.product_tfidf).ravel()
+            candidates["search_score"] = [relevance[self.item_to_idx[pid]] for pid in candidates["product_id"]]
+            candidates = candidates[candidates["search_score"] > 0].copy()
+        else:
+            candidates["search_score"] = 0.0
+        if max_price is not None:
+            candidates = candidates[candidates["price"] <= max_price]
+        if category and category != "All":
+            candidates = candidates[candidates["category"] == category]
+        if brand and brand != "All":
+            candidates = candidates[candidates["brand"] == brand]
+        # Only 500 catalogue items: score all eligible candidates to avoid losing
+        # a fresh interest during candidate retrieval.
+        return self._rank(user_id, candidates, self.get_profile(user_id), query, top_n)
 
-        candidates["purchase_probability"] = (
-            self.model.predict_proba(X)[:, 1]
-        )
-
-        # Personalized scores
-        candidates["collaborative_score"] = (
-            self.collaborative_scores(user_id, ids)
-        )
-
-        candidates["content_score"] = (
-            self.content_scores(user_id, ids)
-        )
-
-        # Hybrid ranking
-        candidates["final_score"] = (
-            0.30 * candidates["search_score"]
-            + 0.40 * candidates["purchase_probability"]
-            + 0.20 * candidates["collaborative_score"]
-            + 0.10 * candidates["content_score"]
-        )
-
-        return candidates.sort_values(
-            "final_score",
-            ascending=False
-        ).head(top_n).reset_index(drop=True)
+    def similar_products(self, user_id, product_id, top_n=6):
+        if product_id not in self.item_to_idx:
+            return self.products.iloc[:0].copy()
+        excluded = self.excluded_products(user_id) | {product_id}
+        candidates = self.products[~self.products["product_id"].isin(excluded)].copy()
+        positions = [self.item_to_idx[pid] for pid in candidates["product_id"]]
+        similarities = cosine_similarity(
+            self.product_tfidf[positions], self.product_tfidf[self.item_to_idx[product_id]]).ravel()
+        candidates = candidates[similarities > 0].copy()
+        return self._rank(user_id, candidates, self.get_profile(user_id), top_n=top_n, similar_to=product_id)
